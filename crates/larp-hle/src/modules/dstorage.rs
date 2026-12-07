@@ -550,19 +550,23 @@ fn total_ram_gib() -> Option<u64> {
     None
 }
 
-/// Physical-RAM worker tiers matching `larp_gpu::pipeline::make::memory_cap`.
-///
-/// Unset `LARP_DSTORAGE_WORKERS` shares system RAM with concurrent host
-/// D3D12 pipeline compilation (~400–600 MiB working set per compile worker,
-/// capped by the same tiers) and DirectStorage staging (`STAGING` = 32 MiB
-/// default, plus per-worker decode allocations and thread stacks). Bounding
-/// default decompression workers to `memory_cap(ram_gib)` (4 at <=16 GiB,
-/// 6 at <=24 GiB, 12 at <=32 GiB, 16 at <=64 GiB, 24 above, 8 if unknown;
-/// `GlobalMemoryStatusEx` rounds `ullTotalPhys >> 30` down, so 16/24/32/64 GiB
-/// hosts typically report 15/23/31/63 GiB) prevents thread/allocator pressure
-/// on high-core-count, 16–32 GiB PCs while workers run at
-/// `THREAD_PRIORITY_BELOW_NORMAL`. Explicit `LARP_DSTORAGE_WORKERS` /
-/// `DARNER_DSTORAGE_WORKERS` stays uncapped by RAM (`clamp(1, 64)`).
+#[cfg(windows)]
+fn available_physical_ram_gib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `dwLength` is initialized to the struct size and Windows fills the buffer.
+    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem.ullAvailPhys >> 30)
+}
+
+#[cfg(not(windows))]
+fn available_physical_ram_gib() -> Option<u64> {
+    None
+}
+
+/// Installed-memory tier cap for the default DirectStorage worker policy.
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
         Some(gb) if gb <= 16 => 4,
@@ -574,8 +578,39 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
     }
 }
 
-fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
-    parallelism.max(1).min(memory_cap(ram_gib))
+fn available_memory_cap(available_gib: Option<u64>) -> usize {
+    match available_gib {
+        Some(gb) if gb < 2 => 1,
+        Some(gb) if gb < 4 => 2,
+        Some(gb) if gb < 8 => 4,
+        _ => usize::MAX,
+    }
+}
+
+/// Default DirectStorage worker counts are bounded by installed and available RAM.
+///
+/// Unset `LARP_DSTORAGE_WORKERS` shares system RAM with concurrent host
+/// D3D12 pipeline compilation (~400–600 MiB working set per compile worker),
+/// DirectStorage staging (`STAGING` = 32 MiB by default), per-worker decode
+/// allocations and thread stacks. The installed-memory tiers are 4 workers
+/// up to 16 GiB, 6 up to 24 GiB, 12 up to 32 GiB, 16 up to 64 GiB, 24 above,
+/// or 8 when unknown. `GlobalMemoryStatusEx` rounds `ullTotalPhys >> 30` down,
+/// so 16/24/32/64 GiB hosts typically report 15/23/31/63 GiB.
+///
+/// A second cap uses currently available physical RAM at first scheduler use:
+/// 1 worker below 2 GiB, 2 below 4 GiB, and 4 below 8 GiB. If that query fails,
+/// the installed-memory cap remains in effect. Workers run at
+/// `THREAD_PRIORITY_BELOW_NORMAL`. Explicit `LARP_DSTORAGE_WORKERS` /
+/// `DARNER_DSTORAGE_WORKERS` overrides stay uncapped by RAM (`clamp(1, 64)`).
+fn dstorage_workers_for(
+    ram_gib: Option<u64>,
+    available_gib: Option<u64>,
+    parallelism: usize,
+) -> usize {
+    parallelism
+        .max(1)
+        .min(memory_cap(ram_gib))
+        .min(available_memory_cap(available_gib))
 }
 
 /// The scheduler, with its workers started on first use; `None` if not
@@ -606,7 +641,9 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
+        let ram_gib = total_ram_gib();
+        let available_gib = available_physical_ram_gib();
+        let default_workers = dstorage_workers_for(ram_gib, available_gib, parallelism);
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
@@ -621,7 +658,13 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        tracing::debug!(
+            workers = started,
+            default_workers,
+            installed_ram_gib = ?ram_gib,
+            available_physical_ram_gib = ?available_gib,
+            "dstorage: workers"
+        );
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -1704,23 +1747,40 @@ mod queue_tests {
     }
 
     #[test]
-    fn dstorage_workers_are_capped_by_installed_memory() {
-        assert_eq!(dstorage_workers_for(Some(15), 16), 4);
-        assert_eq!(dstorage_workers_for(Some(16), 16), 4);
-        assert_eq!(dstorage_workers_for(Some(17), 16), 6);
-        assert_eq!(dstorage_workers_for(Some(23), 16), 6);
-        assert_eq!(dstorage_workers_for(Some(24), 16), 6);
-        assert_eq!(dstorage_workers_for(Some(25), 16), 12);
-        assert_eq!(dstorage_workers_for(Some(31), 24), 12);
-        assert_eq!(dstorage_workers_for(Some(32), 16), 12);
-        assert_eq!(dstorage_workers_for(Some(33), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(63), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(64), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(65), 32), 24);
-        assert_eq!(dstorage_workers_for(Some(128), 32), 24);
-        assert_eq!(dstorage_workers_for(None, 12), 8);
-        assert_eq!(dstorage_workers_for(Some(32), 4), 4);
-        assert_eq!(dstorage_workers_for(Some(16), 0), 1);
+    fn dstorage_workers_are_capped_by_installed_and_available_memory() {
+        assert_eq!(dstorage_workers_for(Some(15), Some(16), 16), 4);
+        assert_eq!(dstorage_workers_for(Some(16), Some(16), 16), 4);
+        assert_eq!(dstorage_workers_for(Some(17), Some(16), 16), 6);
+        assert_eq!(dstorage_workers_for(Some(23), Some(16), 16), 6);
+        assert_eq!(dstorage_workers_for(Some(24), Some(16), 16), 6);
+        assert_eq!(dstorage_workers_for(Some(25), Some(16), 16), 12);
+        assert_eq!(dstorage_workers_for(Some(31), Some(16), 24), 12);
+        assert_eq!(dstorage_workers_for(Some(32), Some(16), 16), 12);
+        assert_eq!(dstorage_workers_for(Some(33), Some(16), 32), 16);
+        assert_eq!(dstorage_workers_for(Some(63), Some(16), 32), 16);
+        assert_eq!(dstorage_workers_for(Some(64), Some(16), 32), 16);
+        assert_eq!(dstorage_workers_for(Some(65), Some(16), 32), 24);
+        assert_eq!(dstorage_workers_for(Some(128), Some(16), 32), 24);
+        assert_eq!(dstorage_workers_for(None, Some(16), 12), 8);
+        assert_eq!(dstorage_workers_for(Some(32), Some(16), 4), 4);
+        assert_eq!(dstorage_workers_for(Some(16), Some(16), 0), 1);
+        assert_eq!(dstorage_workers_for(Some(32), Some(8), 16), 12);
+        assert_eq!(dstorage_workers_for(Some(32), Some(7), 16), 4);
+        assert_eq!(dstorage_workers_for(Some(32), Some(4), 16), 4);
+        assert_eq!(dstorage_workers_for(Some(32), Some(3), 16), 2);
+        assert_eq!(dstorage_workers_for(Some(32), Some(2), 16), 2);
+        assert_eq!(dstorage_workers_for(Some(32), Some(1), 16), 1);
+        assert_eq!(dstorage_workers_for(Some(32), Some(0), 16), 1);
+        assert_eq!(dstorage_workers_for(Some(32), None, 16), 12);
+    }
+
+    #[test]
+    fn low_available_ram_reduces_default_worker_concurrency() {
+        let installed_only = dstorage_workers_for(Some(32), None, 16);
+        let pressure_aware = dstorage_workers_for(Some(32), Some(3), 16);
+        assert_eq!(installed_only, 12);
+        assert_eq!(pressure_aware, 2);
+        assert_eq!(pressure_aware * 100 / installed_only, 16);
     }
 
     fn test_lanes(staging: u64) -> Lanes {
