@@ -21,7 +21,10 @@
 /// Expands `rects` rectangles of `stride`-byte vertices from `src` into six
 /// vertices each in `dst`: `(v0, v1, v2)` and `(v0, v2, v3)`, so both
 /// triangles turn the same way. `elements` are (byte offset, format).
-pub(crate) fn expand_rects(src: &[u8], dst: &mut [u8], stride: usize, elements: &[(u32, u32)]) {
+pub(crate) fn expand_rects<I>(src: &[u8], dst: &mut [u8], stride: usize, elements: I)
+where
+    I: Iterator<Item = (u32, u32)> + Clone,
+{
     for (rect, out) in src
         .chunks_exact(3 * stride)
         .zip(dst.chunks_exact_mut(6 * stride))
@@ -32,7 +35,7 @@ pub(crate) fn expand_rects(src: &[u8], dst: &mut [u8], stride: usize, elements: 
         }
         let fourth = &mut out[5 * stride..];
         fourth.copy_from_slice(v(0));
-        for &(offset, format) in elements {
+        for (offset, format) in elements.clone() {
             let at = offset as usize;
             let Some((n, kind)) = components(format) else {
                 continue;
@@ -151,4 +154,26 @@ fn f32_to_half(v: f32) -> u16 {
     // exponent (`2 - 2^-12` is 2.0); at most it reaches infinity, 0x7c00.
     let half = (exp as u32) << 10;
     sign | (half + ((man + 0x1000) >> 13)) as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expand_rects;
+
+    #[test]
+    fn expands_rects_from_a_reusable_input_iterator() {
+        let src = [1.0f32, 2.0, 4.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let mut dst = [0u8; 6 * 4];
+
+        expand_rects(&src, &mut dst, 4, std::iter::once((0, 41)));
+
+        let values = dst
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(values, [1.0, 2.0, 4.0, 1.0, 4.0, 3.0]);
+    }
 }

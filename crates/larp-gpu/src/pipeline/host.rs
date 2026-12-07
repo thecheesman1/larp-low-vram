@@ -371,6 +371,26 @@ pub(crate) struct Input {
     pub(crate) per_instance: bool,
 }
 
+/// Keep per-vertex inputs contiguous by slot so rectangle draws can borrow
+/// each slot's inputs without rebuilding a filtered heap vector. D3D12 limits
+/// input layouts to 32 elements, so compact byte ranges are sufficient.
+fn input_layout(mut inputs: Vec<Input>) -> (Arc<[Input]>, [(u8, u8); 32]) {
+    inputs.retain(|input| !input.per_instance);
+    inputs.sort_by_key(|input| input.slot);
+
+    let mut ranges = [(0, 0); 32];
+    let mut cursor = 0;
+    for (slot, range) in ranges.iter_mut().enumerate() {
+        let start = cursor;
+        while cursor < inputs.len() && inputs[cursor].slot == slot as u32 {
+            cursor += 1;
+        }
+        *range = (start as u8, cursor as u8);
+    }
+
+    (inputs.into(), ranges)
+}
+
 /// The console's own primitive topology types.
 const RECTANGLES: i32 = 19;
 const QUADS: i32 = 32;
@@ -563,7 +583,8 @@ pub(crate) struct HostPipeline {
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
-    pub(crate) inputs: Vec<Input>,
+    pub(crate) inputs: Arc<[Input]>,
+    pub(crate) input_ranges: [(u8, u8); 32],
     /// Has the geometry stage that completes the console's rectangles
     /// (`larp_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
@@ -892,7 +913,8 @@ impl HostPipeline {
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
-                inputs: Vec::new(),
+                inputs: Vec::new().into(),
+                input_ranges: [(0, 0); 32],
                 rects: false,
                 state: String::new(),
                 samples: 1,
@@ -949,7 +971,8 @@ impl HostPipeline {
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
-                inputs: Vec::new(),
+                inputs: Vec::new().into(),
+                input_ranges: [(0, 0); 32],
                 rects: false,
                 state: String::new(),
                 samples: g.samples.Count.max(1),
@@ -1068,6 +1091,7 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
+        let (inputs, input_ranges) = input_layout(g.elements());
         Some(HostPipeline {
             compute: false,
             mesh: false,
@@ -1076,7 +1100,8 @@ impl HostPipeline {
             stages: bound,
             name: format!("{shaders:?}"),
             slots: g.slots(),
-            inputs: g.elements(),
+            inputs,
+            input_ranges,
             rects: rect_gs.is_some(),
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
@@ -1608,5 +1633,54 @@ mod quad_mask_tests {
     fn the_default_state_does_not_take_the_quad_mask() {
         // Topology undefined and no depth format: not prewarmed.
         assert!(!GraphicsState::default().takes_quad_mask());
+    }
+}
+
+#[cfg(test)]
+mod input_layout_tests {
+    use super::{input_layout, Input};
+
+    #[test]
+    fn groups_per_vertex_inputs_by_slot_and_preserves_order() {
+        let (inputs, ranges) = input_layout(vec![
+            Input {
+                slot: 2,
+                offset: 20,
+                format: 1,
+                per_instance: false,
+            },
+            Input {
+                slot: 0,
+                offset: 0,
+                format: 1,
+                per_instance: false,
+            },
+            Input {
+                slot: 1,
+                offset: 8,
+                format: 1,
+                per_instance: true,
+            },
+            Input {
+                slot: 2,
+                offset: 24,
+                format: 1,
+                per_instance: false,
+            },
+            Input {
+                slot: 1,
+                offset: 12,
+                format: 1,
+                per_instance: false,
+            },
+        ]);
+
+        assert_eq!(ranges[0], (0, 1));
+        assert_eq!(ranges[1], (1, 2));
+        assert_eq!(ranges[2], (2, 4));
+        assert_eq!(ranges[3], (4, 4));
+        let slot_two = usize::from(ranges[2].0);
+        assert_eq!(inputs[slot_two].offset, 20);
+        assert_eq!(inputs[slot_two + 1].offset, 24);
     }
 }
