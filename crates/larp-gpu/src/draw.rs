@@ -7006,15 +7006,13 @@ impl State {
         };
         let rects = u64::from(count / 3);
         for slot in 0..32 {
-            let elements: Vec<(u32, u32)> = p
-                .inputs
-                .iter()
-                .filter(|e| e.slot == slot && !e.per_instance)
-                .map(|e| (e.offset, e.format))
-                .collect();
-            if elements.is_empty() {
+            let (start, end) = p.input_ranges[slot as usize];
+            if start == end {
                 continue;
             }
+            // Keep the immutable pipeline input layout alive for deferred expansion.
+            // Clone its Arc instead of allocating a filtered Vec for every draw.
+            let inputs = p.inputs.clone();
             let v = self.vertex[slot as usize];
             let stride = u64::from(v.stride);
             let from = v.address + u64::from(first) * stride;
@@ -7083,7 +7081,14 @@ impl State {
                     // that places vertices by `SV_VertexID`).
                     let mut src = vec![0u8; n * 3 * stride];
                     if crate::safecopy::copy_known(from as *const u8, src.as_mut_ptr(), src.len()) {
-                        crate::primitive::expand_rects(&src, dst, stride, &elements);
+                        crate::primitive::expand_rects(
+                            &src,
+                            dst,
+                            stride,
+                            inputs[usize::from(start)..usize::from(end)]
+                                .iter()
+                                .map(|e| (e.offset, e.format)),
+                        );
                     } else {
                         dst.fill(0);
                         crate::pieces::rects_gone();
@@ -7093,7 +7098,14 @@ impl State {
                 // SAFETY: the vertices lie in a title buffer (checked when
                 // recorded).
                 let src = unsafe { std::slice::from_raw_parts(from as *const u8, n * 3 * stride) };
-                crate::primitive::expand_rects(src, dst, stride, &elements);
+                crate::primitive::expand_rects(
+                    src,
+                    dst,
+                    stride,
+                    inputs[usize::from(start)..usize::from(end)]
+                        .iter()
+                        .map(|e| (e.offset, e.format)),
+                );
             });
             let view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: gpu,
