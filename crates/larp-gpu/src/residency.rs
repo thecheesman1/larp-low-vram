@@ -1,11 +1,10 @@
 //! WDDM video-memory residency priorities (`ID3D12Device1::SetResidencyPriority`).
 //!
-//! By default every D3D12 heap and committed resource receives
-//! `D3D12_RESIDENCY_PRIORITY_NORMAL`. On 6–12 GiB GPUs under memory pressure,
-//! WDDM's video memory manager (`VidMm`) treats render targets, depth-stencil
-//! buffers, frame-generation surfaces, and GPU work heaps the same as cold
-//! streamed textures or system-memory staging buffers, causing eviction stalls
-//! when hot frame resources are paged out across PCIe.
+//! D3D12's default is `D3D12_RESIDENCY_PRIORITY_NORMAL` for every heap and
+//! committed resource. Tiered priorities are enabled by default only on
+//! adapters reporting at least 7 GiB of dedicated VRAM (the 8 GiB card class).
+//! A/B reports show tagging can help that class but regress 6 GiB cards, where
+//! pinning hot render targets can leave too little room for WDDM eviction.
 //!
 //! This module assigns a four-tier priority hierarchy strictly within D3D12's
 //! guaranteed non-privileged range (`LOW`..=`HIGH`; `MAXIMUM` is avoided per
@@ -25,8 +24,8 @@
 //! Note: D3D12 requires `SetResidencyPriority` to be called on committed
 //! resources or on the owning `ID3D12Heap` (never on placed resources).
 //!
-//! Enabled by default; set `LARP_RESIDENCY_PRIORITY=0` (or `off`/`false`/`no`)
-//! to disable for A/B testing.
+//! Set `LARP_RESIDENCY_PRIORITY=1` to force priorities on any adapter, or
+//! `0`/`off`/`false`/`no` to disable them regardless of adapter memory.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -82,25 +81,55 @@ static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Cleared once if the runtime reports `ID3D12Device1` / `SetResidencyPriority` unsupported.
 static SUPPORTED: AtomicBool = AtomicBool::new(true);
 
-fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
-    value
-        .and_then(|v| v.to_str())
-        .map(str::trim)
-        .is_none_or(|v| {
+const MIN_DEFAULT_DEDICATED_VRAM_BYTES: u64 = 7 * 1024 * 1024 * 1024;
+
+fn flag_setting(value: Option<&std::ffi::OsStr>) -> Option<bool> {
+    value.map(|v| {
+        v.to_str().map(str::trim).is_none_or(|v| {
             v != "0"
                 && !v.eq_ignore_ascii_case("off")
                 && !v.eq_ignore_ascii_case("false")
                 && !v.eq_ignore_ascii_case("no")
         })
+    })
 }
 
-/// Whether WDDM residency priority tagging is active (`LARP_RESIDENCY_PRIORITY`, default on).
+fn default_enabled_for_dedicated_vram(dedicated_vram_bytes: u64) -> bool {
+    dedicated_vram_bytes >= MIN_DEFAULT_DEDICATED_VRAM_BYTES
+}
+
+fn enabled_for_dedicated_vram(
+    dedicated_vram_bytes: u64,
+    override_setting: Option<bool>,
+) -> bool {
+    override_setting.unwrap_or_else(|| default_enabled_for_dedicated_vram(dedicated_vram_bytes))
+}
+
+/// Whether WDDM residency priority tagging is active (default on at 7 GiB+
+/// reported dedicated VRAM).
 #[inline]
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(on) = ON.get() {
+        return *on;
+    }
+
+    let override_setting =
+        flag_setting(std::env::var_os("LARP_RESIDENCY_PRIORITY").as_deref());
+    let Some(host) = crate::host::host_if_initialized() else {
+        // Do not permanently cache the conservative pre-host answer. The first
+        // resource can be created while the host is still being published.
+        return override_setting.unwrap_or(false);
+    };
+    let dedicated_vram_bytes = host.adapter_memory();
+    let on = enabled_for_dedicated_vram(dedicated_vram_bytes, override_setting);
     *ON.get_or_init(|| {
-        let on = flag_on(std::env::var_os("LARP_RESIDENCY_PRIORITY").as_deref());
-        tracing::info!(on, "residency: WDDM tiered residency priorities (LARP_RESIDENCY_PRIORITY)");
+        tracing::info!(
+            on,
+            dedicated_vram_mib = dedicated_vram_bytes / (1024 * 1024),
+            override_setting = ?override_setting,
+            "residency: WDDM tiered residency priorities (LARP_RESIDENCY_PRIORITY)"
+        );
         on
     })
 }
@@ -206,18 +235,42 @@ mod tests {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-    use super::{Priority, counts, flag_on, for_texture_flags, set_heap, set_resource};
+    use super::{
+        Priority, counts, enabled_for_dedicated_vram, flag_setting, for_texture_flags, set_heap,
+        set_resource,
+    };
 
     #[test]
-    fn env_flag_defaults_on_and_respects_disable_values() {
-        assert!(flag_on(None));
-        assert!(flag_on(Some(OsStr::new(""))));
-        assert!(flag_on(Some(OsStr::new("1"))));
-        assert!(flag_on(Some(OsStr::new("on"))));
-        assert!(flag_on(Some(OsStr::new("true"))));
-        for off in ["0", "off", "OFF", "false", "FALSE", "no", "NO", " 0 ", "off\r\n", "\tfalse "] {
-            assert!(!flag_on(Some(OsStr::new(off))), "{off:?} should disable residency priorities");
+    fn env_flag_parses_explicit_overrides() {
+        assert_eq!(flag_setting(None), None);
+        assert_eq!(flag_setting(Some(OsStr::new(""))), Some(true));
+        assert_eq!(flag_setting(Some(OsStr::new("1"))), Some(true));
+        assert_eq!(flag_setting(Some(OsStr::new("on"))), Some(true));
+        assert_eq!(flag_setting(Some(OsStr::new("true"))), Some(true));
+        for off in [
+            "0", "off", "OFF", "false", "FALSE", "no", "NO", " 0 ", "off\r\n", "\tfalse ",
+        ] {
+            assert_eq!(
+                flag_setting(Some(OsStr::new(off))),
+                Some(false),
+                "{off:?} should disable residency priorities"
+            );
         }
+    }
+
+    #[test]
+    fn low_vram_defaults_to_normal_but_explicit_override_wins() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+        assert!(!enabled_for_dedicated_vram(0, None));
+        assert!(!enabled_for_dedicated_vram(6 * GIB, None));
+        assert!(!enabled_for_dedicated_vram(7 * GIB - 1, None));
+        assert!(enabled_for_dedicated_vram(7 * GIB, None));
+        assert!(enabled_for_dedicated_vram(7_956 * MIB, None));
+        assert!(enabled_for_dedicated_vram(8 * GIB, None));
+        assert!(enabled_for_dedicated_vram(12 * GIB, None));
+        assert!(enabled_for_dedicated_vram(6 * GIB, Some(true)));
+        assert!(!enabled_for_dedicated_vram(12 * GIB, Some(false)));
     }
 
     #[test]
@@ -256,6 +309,9 @@ mod tests {
     #[test]
     #[ignore = "requires a D3D12 device"]
     fn set_residency_priority_succeeds_for_all_tiers_on_hardware() {
+        // SAFETY: this ignored hardware test is run in isolation; force the
+        // opt-in so it still exercises SetResidencyPriority on low-VRAM hosts.
+        unsafe { std::env::set_var("LARP_RESIDENCY_PRIORITY", "1") };
         let mut device: Option<ID3D12Device> = None;
         // SAFETY: plain device creation on the default adapter.
         unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }
