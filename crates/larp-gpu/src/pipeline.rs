@@ -64,6 +64,8 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Whether its code can store anything ([`Shader::stores_anything`]).
+    stores_any: OnceLock<bool>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -112,6 +114,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                stores_any: OnceLock::new(),
             })
         })
         .clone()
@@ -138,6 +141,19 @@ pub(crate) struct Translated {
 }
 
 impl Shader {
+    /// Whether its code can store anything a later pass, a later frame or
+    /// the title's CPU may read: a store or atomic to a buffer, to title
+    /// memory by address, or to a texture through unordered access
+    /// ([`stores`], [`stores_by_address`], [`stores_images`]); true when its
+    /// code is not known. From the translation when that is made, else from
+    /// the console programs alone, so asking makes no translation.
+    pub(crate) fn stores_anything(&self) -> bool {
+        *self.stores_any.get_or_init(|| match self.translated.get() {
+            Some(Some(t)) => t.stores || t.stores_by_address || t.stores_images,
+            _ => container_stores(&self.container),
+        })
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -390,6 +406,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        stores_any: OnceLock::new(),
     }))
 }
 
@@ -423,6 +440,30 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
         crate::shader_cache::host_shader(container)?
     };
     Ok(native_half(host, programs))
+}
+
+/// [`Shader::stores_anything`] of a container not translated: whether its
+/// console programs can store anything ([`programs_store`]); true when
+/// they cannot be read, as [`translate`] takes a container without them.
+fn container_stores(container: &[u8]) -> bool {
+    use larp_shader::{Container, FourCC};
+    let Ok(c) = Container::parse(container) else {
+        return true;
+    };
+    let Some(part) = c.part(FourCC::DXIL) else {
+        return true;
+    };
+    let Ok(programs) = larp_shader::native_programs(part.data) else {
+        return true;
+    };
+    programs_store(&programs)
+}
+
+/// Whether any of `programs` can store anything ([`stores`],
+/// [`stores_by_address`], [`stores_images`]); true for none, as
+/// [`native_half`] counts it.
+fn programs_store(programs: &[larp_shader::NativeProgram]) -> bool {
+    programs.is_empty() || programs.iter().any(|p| stores(p) || stores_by_address(p) || stores_images(p))
 }
 
 /// [`Translated`] of `host` and the console programs of its container.
@@ -1152,5 +1193,44 @@ mod stream_tests {
         // Checked arithmetic still rejects wrapped offsets and ends.
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+    }
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::programs_store;
+
+    /// A pixel program of these GFX10 instruction words.
+    fn program(words: &[u32]) -> larp_shader::NativeProgram {
+        larp_shader::NativeProgram {
+            stage: larp_shader::HwStage::Ps,
+            wave64: false,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: Default::default(),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    const BUFFER_LOAD_DWORD: [u32; 2] = [0xE030_0000, 0];
+    const BUFFER_STORE_DWORD: [u32; 2] = [0xE070_0000, 0];
+    const GLOBAL_STORE_DWORD: [u32; 2] = [0xDC70_8000, 0];
+    const IMAGE_STORE: [u32; 2] = [0xF020_0000, 0];
+
+    #[test]
+    fn programs_that_can_store_anything_are_told_apart() {
+        // Reads only: stores nothing.
+        assert!(!programs_store(&[program(&[S_ENDPGM])]));
+        assert!(!programs_store(&[program(&[BUFFER_LOAD_DWORD[0], BUFFER_LOAD_DWORD[1], S_ENDPGM])]));
+        // A store to a buffer, to title memory by address, or to a texture.
+        for store in [BUFFER_STORE_DWORD, GLOBAL_STORE_DWORD, IMAGE_STORE] {
+            assert!(programs_store(&[program(&[store[0], store[1], S_ENDPGM])]), "{store:x?}");
+            assert!(programs_store(&[program(&[S_ENDPGM]), program(&[store[0], store[1], S_ENDPGM])]));
+        }
+        // Unknown code, or no program at all: counted as storing.
+        assert!(programs_store(&[program(&[0xFFFF_FFFF])]));
+        assert!(programs_store(&[]));
     }
 }

@@ -72,6 +72,9 @@ pub(crate) struct Pending {
     /// When ([`crate::host::now_ms`]) a draw with it was first skipped
     /// while a worker made it ([`skips_new`]); `u64::MAX` before that.
     skipped_since: AtomicU64,
+    /// New to the cache, its draws were not skipped because a program of
+    /// it can store ([`may_skip`]); said once ([`note_kept_for_stores`]).
+    kept_for_stores: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -109,6 +112,7 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             skipped_since: AtomicU64::new(u64::MAX),
+            kept_for_stores: AtomicBool::new(false),
             base: None,
         }
     }
@@ -131,6 +135,7 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             skipped_since: AtomicU64::new(u64::MAX),
+            kept_for_stores: AtomicBool::new(false),
             base: Some(base.clone()),
         }
     }
@@ -802,7 +807,10 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
 /// thread). A pipeline with a blob is made from it in well under a
 /// millisecond (788 mesh pipelines at 0.2 ms on average, one run), so those
 /// still wait, as do lasting ones ([`Pending::lasting`]): what a dispatch
-/// or a bake writes is read later. A skipped draw is an object missing
+/// or a bake writes is read later. So do draws whose programs can store
+/// anything ([`may_skip`]): what such a draw would write besides its
+/// targets' pixels, a later pass, frame or the title's CPU may read or
+/// wait on. A skipped draw is an object missing
 /// for the length of its compile the first time it is seen; a one-time draw
 /// is lost once, as with `LARP_PIPELINE_WAIT_MS`.
 ///
@@ -841,11 +849,49 @@ fn skip_window_open(first_ms: u64, now_ms: u64, limit_ms: u64) -> bool {
 fn skips_new(p: &Pending) -> bool {
     let Some(limit) = skip_new_for() else { return false };
     // (A quad mask variant never waits, `budgeted_wait`: its base pipeline draws meanwhile.)
-    if p.lasting() || p.base.is_some() || p.warmed.load(Ordering::Relaxed) || holding_input() || !workers() {
+    if p.base.is_some() || holding_input() || !workers() {
+        return false;
+    }
+    if !may_skip(p) {
+        if !p.lasting() && !p.warmed.load(Ordering::Relaxed) {
+            note_kept_for_stores(p);
+        }
         return false;
     }
     let first = p.skipped_since.load(Ordering::Relaxed);
     skip_window_open(first, crate::host::now_ms(), limit.as_millis() as u64)
+}
+
+/// Whether a draw with `p` may be skipped at all while it is made
+/// ([`skips_new`]): new to the cache (not [`Pending::warmed`]), not
+/// [`Pending::lasting`], and no program of it can store anything
+/// ([`Shader::stores_anything`]). A skipped draw then leaves nothing out
+/// but its pixels in its targets: no buffer, title memory or texture it
+/// would have written through unordered access goes unwritten, so no later
+/// pass, frame, readback or wait of the title's can depend on the draw.
+/// The others wait as without the switch.
+fn may_skip(p: &Pending) -> bool {
+    !p.lasting() && !p.warmed.load(Ordering::Relaxed) && !p.shaders.iter().any(|s| s.stores_anything())
+}
+
+/// Pipelines new to the cache whose draws waited, not skipped, because a
+/// program of them can store ([`may_skip`]).
+static KEPT_FOR_STORES: AtomicU64 = AtomicU64::new(0);
+
+/// Says, for the first 16 and then at each power of two, a pipeline new to
+/// the cache whose draws wait for it because a program of it can store.
+fn note_kept_for_stores(p: &Pending) {
+    if p.kept_for_stores.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let nth = KEPT_FOR_STORES.fetch_add(1, Ordering::Relaxed) + 1;
+    if nth <= 16 || nth.is_power_of_two() {
+        tracing::info!(
+            shaders = ?p.shaders,
+            nth,
+            "pipeline: draws with a new pipeline wait for it, not skipped: a program of it can store"
+        );
+    }
 }
 
 /// A draw with `p` is skipped: the first one starts its window.
@@ -876,6 +922,7 @@ fn note_made_after_skips(p: &Pending) {
             shaders = ?p.shaders,
             nth,
             new_pipelines_skipped = SKIPPED_NEW.load(Ordering::Relaxed),
+            new_pipelines_kept_for_stores = KEPT_FOR_STORES.load(Ordering::Relaxed),
             "pipeline: draws with a new pipeline were skipped while a worker made it"
         );
     }
@@ -2886,8 +2933,41 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            stores_any: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
+    }
+
+    /// A mesh and pixel pipeline whose programs store (`true`) or not.
+    fn graphics(stores: [bool; 2]) -> Pending {
+        let shaders = [("mesh", stores[0]), ("pixel", stores[1])].map(|(stage, stores)| {
+            Arc::new(Shader {
+                stage,
+                hash: stage.to_owned(),
+                container: Default::default(),
+                translated: OnceLock::new(),
+                quad: OnceLock::new(),
+                stores_any: OnceLock::from(stores),
+            })
+        });
+        Pending::new(shaders.into(), None)
+    }
+
+    #[test]
+    fn only_new_draws_that_store_nothing_may_be_skipped() {
+        // New to the cache, and neither program stores: a skip loses pixels only.
+        assert!(may_skip(&graphics([false, false])));
+        // A program that can store (a UAV, title memory, an image) keeps the wait.
+        assert!(!may_skip(&graphics([false, true])));
+        assert!(!may_skip(&graphics([true, false])));
+        // Known to the cache: made from its blob, it waits as before.
+        let warmed = graphics([false, false]);
+        warmed.warmed.store(true, Ordering::Relaxed);
+        assert!(!may_skip(&warmed));
+        // A program whose code is unknown counts as storing (`stores_anything`).
+        assert!(!may_skip(&Pending::new(vec![pending("pixel", "unknown").shaders[0].clone()], None)));
+        // Lasting (compute): never skipped.
+        assert!(!may_skip(&pending("compute", "c")));
     }
 
     fn drained(queue: &mut Queue) -> Vec<String> {
