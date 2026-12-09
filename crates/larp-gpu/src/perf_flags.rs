@@ -73,10 +73,42 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+/// Experimental 3B inter-list cache for immutable persistent descriptor tables
+/// (`LARP_SHARED_TABLES=1` / `on` enables; default OFF until RX 9070 XT A/B
+/// confirms zero visual corruption, after which this flag will be promoted to
+/// default ON or removed).
+#[inline]
+pub(crate) fn opt_shared_tables() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = flag_opt_in(std::env::var_os("LARP_SHARED_TABLES").as_deref());
+        tracing::info!(on, "perf: inter-list shared persistent table cache (LARP_SHARED_TABLES)");
+        on
+    })
+}
+
+fn flag_opt_in(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::flag_on;
+    use super::{flag_on, flag_opt_in};
     use std::ffi::OsStr;
+
+    #[test]
+    fn opt_in_defaults_off_and_honors_enable_values() {
+        assert!(!flag_opt_in(None));
+        assert!(!flag_opt_in(Some(OsStr::new("0"))));
+        assert!(!flag_opt_in(Some(OsStr::new("off"))));
+        assert!(!flag_opt_in(Some(OsStr::new(""))));
+        for v in ["1", "on", "ON", "true", " 1 ", "\ton\r\n"] {
+            assert!(flag_opt_in(Some(OsStr::new(v))), "{v:?} should enable opt-in flag");
+        }
+    }
 
     #[test]
     fn unset_or_other_values_leave_the_optimization_on() {
