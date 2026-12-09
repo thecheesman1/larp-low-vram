@@ -2,12 +2,15 @@
 //! outside DirectStorage.
 //!
 //! `LARP_FILES_BUFFERED` (on by default; `0` or `off` turns it off): the
-//! title's opens for reading (read access, no write access) lose
-//! `FILE_FLAG_NO_BUFFERING` and gain `FILE_FLAG_SEQUENTIAL_SCAN` unless
-//! `FILE_FLAG_RANDOM_ACCESS` is set, so their reads go through the system's
+//! title's opens for reading (read access, no write access) that ask for
+//! `FILE_FLAG_NO_BUFFERING` lose it and gain `FILE_FLAG_SEQUENTIAL_SCAN`
+//! unless `FILE_FLAG_RANDOM_ACCESS` is set, so their reads go through the system's
 //! file cache: a second start, or a second load of the same data, reads
-//! from memory, and the cache reads ahead. Off: the flags are passed
-//! through as the title gave them.
+//! from memory, and the cache reads ahead. Opens without
+//! `FILE_FLAG_NO_BUFFERING` keep their flags either way: the cache already
+//! serves them, and a read-ahead hint on archives read at random would
+//! only waste reads. Off: the flags are passed through as the title gave
+//! them.
 //!
 //! Promotion/removal plan: keep `LARP_FILES_BUFFERED` on by default with `=0`
 //! kill-switch for A/B testing on RX 9070 XT; remove the kill-switch once A/B
@@ -63,10 +66,10 @@ fn for_reading(access: u32) -> bool {
 }
 
 /// The flags an open is given: the title's `flags`, unless `buffered` and
-/// the open is for reading; then without `NO_BUFFERING`, and with
-/// `SEQUENTIAL_SCAN` unless `RANDOM_ACCESS` is set.
+/// the open is for reading past the cache (`NO_BUFFERING`); then without
+/// `NO_BUFFERING`, and with `SEQUENTIAL_SCAN` unless `RANDOM_ACCESS` is set.
 pub(super) fn flags_for(access: u32, flags: u32, buffered: bool) -> u32 {
-    if !buffered || !for_reading(access) {
+    if !buffered || flags & NO_BUFFERING == 0 || !for_reading(access) {
         return flags;
     }
     let flags = flags & !NO_BUFFERING;
@@ -143,7 +146,9 @@ mod tests {
             SEQUENTIAL_SCAN,
             "FILE_READ_DATA reads"
         );
-        assert_eq!(flags_for(GENERIC_READ, 0, true), SEQUENTIAL_SCAN);
+        // Opens the cache already serves keep their flags.
+        assert_eq!(flags_for(GENERIC_READ, 0, true), 0);
+        assert_eq!(flags_for(GENERIC_READ, OVERLAPPED | RANDOM_ACCESS, true), OVERLAPPED | RANDOM_ACCESS);
         // ... unless the title reads at random.
         assert_eq!(
             flags_for(GENERIC_READ, NO_BUFFERING | RANDOM_ACCESS, true),
