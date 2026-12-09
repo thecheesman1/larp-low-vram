@@ -1163,6 +1163,9 @@ impl SharedTable {
     }
 }
 
+/// Most persistent tables [`shared_tables`] keeps before it is emptied.
+const SHARED_TABLES_MOST: usize = 4096;
+
 type SharedTableMap = std::collections::HashMap<(usize, u64, u32), std::sync::Arc<SharedTable>>;
 
 fn shared_tables() -> &'static std::sync::RwLock<SharedTableMap> {
@@ -5845,6 +5848,7 @@ impl State {
                 _ => None,
             };
             let shared_hit = if let Some(i) = persistent_idx
+                && staged_here
                 && crate::perf_flags::opt_shared_tables()
                 && let Some(shared) = shared_tables()
                     .read()
@@ -5852,6 +5856,7 @@ impl State {
                     .get(&(heap_key, table, i))
                     .filter(|s| s.matches(writes, now.moved, in_heap))
                     .cloned()
+                && self.shared_words_stand(&shared, host.title_null(), title, handle)
             {
                 shared.apply_to(built, writes, self.part, list.id(), self.live.serial(), heap_key, now);
                 let Some(place) = self.put(list, heap_key, host, &built.words) else {
@@ -6002,10 +6007,13 @@ impl State {
                     && crate::descriptor::stage::moved() == now.moved
                     && let Some(shared) = SharedTable::from_built(built, writes, now.moved, in_heap, host.title_null())
                 {
-                    shared_tables()
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert((heap_key, table, i), std::sync::Arc::new(shared));
+                    let mut cache = shared_tables().write().unwrap_or_else(|e| e.into_inner());
+                    // Tables whose memory went away leave their keys: bounded
+                    // by emptying it whole (each is built again at a miss).
+                    if cache.len() >= SHARED_TABLES_MOST && !cache.contains_key(&(heap_key, table, i)) {
+                        cache.clear();
+                    }
+                    cache.insert((heap_key, table, i), std::sync::Arc::new(shared));
                 }
                 if !from_before {
                     return Some(());
@@ -6179,6 +6187,44 @@ impl State {
         }
     }
 
+    /// Whether the words of `shared`, built by another list, name for this
+    /// state the slots they named for that one: every word but the null
+    /// slot is the staged slot `stage::find` gives now, under this state's
+    /// own `live`, for the entry's record. Only such a look makes the slot
+    /// stand while this state is live (`stage`'s module notes, "The order
+    /// of lists"): a set that ends or a view let go as idle gives its slots
+    /// back uncounted by `stage::moved`, once the list that named them has
+    /// ended, so `SharedTable::matches` alone does not keep them. Each slot
+    /// found is noted as named, as a take of it would be ([`Seen`]).
+    fn shared_words_stand(
+        &mut self,
+        shared: &SharedTable,
+        title_null: u32,
+        title: impl Fn(u32) -> Option<u32>,
+        handle: impl Fn(u32) -> u64,
+    ) -> bool {
+        use crate::descriptor::stage;
+        for &e in &shared.entries {
+            let k = e & crate::tablefill::INDEX;
+            let Some(&word) = shared.words.get(k as usize) else {
+                return false;
+            };
+            if word == title_null {
+                continue;
+            }
+            let found = title(k)
+                .and_then(|_| crate::descriptor::staged_record(handle(k)))
+                .and_then(|r| stage::find(&r, &self.live));
+            if found.is_none_or(|taken| taken.index() != word) {
+                return false;
+            }
+            if let Some(n) = stage::numbered(word) {
+                self.seen.named.set(n);
+            }
+        }
+        true
+    }
+
     /// The memory of a list's entry made readable for a stage that reads
     /// it, at a bind after the one that took its slot: `word` is the list's
     /// word for the record at `handle`, an entry its layout names as `kind`,
@@ -6216,11 +6262,13 @@ impl State {
             if let Some(taken) = stage::find(&r, &self.live)
                 && taken.index() == word
             {
-                self.seen.named.set(n);
-                return readable(list, kind, taken.view(), Some(&taken)).map(|steady| {
-                    self.seen.made_ready(list, n, steady);
-                    steady.lasts()
-                });
+                return match readable(list, kind, taken.view(), Some(&taken)) {
+                    Some(steady) if self.seen.named.test(n) => {
+                        self.seen.made_ready(list, n, steady);
+                        Some(steady.lasts())
+                    }
+                    _ => None,
+                };
             }
         }
         match crate::descriptor::view(handle) {
