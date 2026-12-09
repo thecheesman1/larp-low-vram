@@ -24,6 +24,9 @@ use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
 use crate::{HleExport, HleModule, hle_export};
 
+#[path = "files/opens.rs"]
+mod opens;
+
 /// The host's own function: what the import would have been bound to.
 macro_rules! host {
     ($dll:literal, $name:literal: $ty:ty) => {{
@@ -295,13 +298,15 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
+    let given = opens::flags_for(access, flags, opens::buffered());
+    opens::note(access, flags, given);
     host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
         share,
         security,
         disposition,
-        flags,
+        given,
         template,
     )
 }
@@ -315,6 +320,8 @@ pub extern "system" fn CreateFileA(
     flags: u32,
     template: Handle,
 ) -> Handle {
+    let given = opens::flags_for(access, flags, opens::buffered());
+    opens::note(access, flags, given);
     match narrow(path) {
         Some(p) => {
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
@@ -323,7 +330,7 @@ pub extern "system" fn CreateFileA(
                 share,
                 security,
                 disposition,
-                flags,
+                given,
                 template,
             )
         }
@@ -334,7 +341,7 @@ pub extern "system" fn CreateFileA(
                 share,
                 security,
                 disposition,
-                flags,
+                given,
                 template,
             )
         }
