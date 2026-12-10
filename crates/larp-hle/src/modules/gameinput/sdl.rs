@@ -43,6 +43,19 @@ use super::{
 /// a snapshot is at most this much older than SDL's state when a poll
 /// reads it.
 const TICK: Duration = Duration::from_millis(1);
+/// Enumerate SDL devices separately from sampling open pads. A disconnected
+/// open pad forces a scan immediately; newly connected pads are discovered
+/// on the next scheduled scan (nominally within 8 ms).
+const PLUG_SCAN: Duration = Duration::from_millis(8);
+
+fn plug_scan_due(
+    last: Option<Instant>,
+    now: Instant,
+    disconnected: impl FnOnce() -> bool,
+) -> bool {
+    last.is_none_or(|last| now.saturating_duration_since(last) >= PLUG_SCAN)
+        || disconnected()
+}
 /// How long the hub's start waits for SDL to start before it gives up on it.
 const START_WAIT: Duration = Duration::from_secs(10);
 /// SDL runs a rumble for a duration; the title, as XInput, sets a speed
@@ -394,6 +407,7 @@ struct Thread<'a> {
     changes: [u32; PADS],
     /// Pads SDL did not open, not tried again while it lists them.
     refused: Vec<u32>,
+    last_plug_scan: Option<Instant>,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
 }
@@ -414,6 +428,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         pads: [const { None }; PADS],
         changes: [0; PADS],
         refused: Vec::new(),
+        last_plug_scan: None,
         rumble_refused: false,
     };
     // The first poll sees the pads there are.
@@ -433,7 +448,16 @@ impl Thread<'_> {
         pump();
         // SAFETY: SDL's call, on its thread.
         unsafe { (self.api.update_gamepads)() };
-        self.plug();
+        let now = Instant::now();
+        // SAFETY: the handles belong to this SDL thread and remain open.
+        if plug_scan_due(self.last_plug_scan, now, || {
+            self.pads.iter().flatten().any(|pad| unsafe {
+                !(self.api.gamepad_connected)(pad.gamepad)
+            })
+        }) {
+            self.last_plug_scan = Some(now);
+            self.plug();
+        }
         self.read();
         self.rumble();
     }
@@ -588,6 +612,51 @@ fn pump() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plug_scan_starts_immediately_then_waits_for_interval() {
+        let start = Instant::now();
+        assert!(plug_scan_due(None, start, || false));
+        assert!(!plug_scan_due(Some(start), start + Duration::from_millis(7), || false));
+        assert!(plug_scan_due(Some(start), start + PLUG_SCAN, || false));
+    }
+
+    #[test]
+    fn disconnected_pad_forces_scan_before_interval() {
+        let start = Instant::now();
+        assert!(plug_scan_due(Some(start), start + TICK, || true));
+    }
+
+    #[test]
+    fn scheduled_scan_skips_disconnect_probe() {
+        let start = Instant::now();
+
+        assert!(plug_scan_due(None, start, || {
+            panic!("startup must not probe connections")
+        }));
+
+        assert!(plug_scan_due(Some(start), start + PLUG_SCAN, || {
+            panic!("scheduled scan must not probe twice")
+        }));
+
+        assert!(plug_scan_due(Some(start), start + TICK, || true));
+        assert!(!plug_scan_due(Some(start), start + TICK, || false));
+    }
+
+    #[test]
+    fn plug_scan_count_is_bounded_for_ideal_ticks() {
+        let start = Instant::now();
+        let mut last = None;
+        let mut scans = 0;
+        for ms in 0..1000 {
+            let now = start + Duration::from_millis(ms);
+            if plug_scan_due(last, now, || false) {
+                last = Some(now);
+                scans += 1;
+            }
+        }
+        assert_eq!(scans, 125);
+    }
 
     #[test]
     fn touchpad_click_and_back_both_map_to_view() {
