@@ -20,7 +20,10 @@
 //! reset allocators affine to their thread prevents a thread that records
 //! dozens of lists a frame from rotating its allocators into lighter
 //! threads' pools and inflating every pool's command-buffer high-water
-//! mark. The lists the card may still run hold their
+//! mark. The trade-off is that each live thread retains its own reset
+//! allocators until it ends, so a workload with many long-lived threads
+//! that record infrequently can keep more total allocators alive than a
+//! single shared pool. The lists the card may still run hold their
 //! leases, and only those: that is what keeps an allocator from being reset
 //! under them, whichever thread recorded, submitted or landed them.
 
@@ -36,38 +39,71 @@ pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
 const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
 
+struct HomeInner<T> {
+    by_kind: [Vec<T>; 2],
+    closed: bool,
+}
+
 /// One thread's reset-and-free allocators, by kind (LIFO for hot reuse).
 struct Home<T> {
-    by_kind: Mutex<[Vec<T>; 2]>,
+    inner: Mutex<HomeInner<T>>,
 }
 
 impl<T> Home<T> {
     fn new() -> Self {
-        Self { by_kind: Mutex::new([Vec::new(), Vec::new()]) }
+        Self { inner: Mutex::new(HomeInner { by_kind: [Vec::new(), Vec::new()], closed: false }) }
     }
 
-    fn push(&self, kind: usize, item: T, free_count: &AtomicUsize) {
-        self.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].push(item);
+    fn push(&self, kind: usize, item: T, free_count: &AtomicUsize) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.closed {
+            drop(inner);
+            drop(item);
+            return false;
+        }
+        inner.by_kind[kind].push(item);
         free_count.fetch_add(1, Relaxed);
+        true
     }
 
     fn pop(&self, kind: usize, free_count: &AtomicUsize) -> Option<T> {
-        let item = self.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+        let item = self.inner.lock().unwrap_or_else(|e| e.into_inner()).by_kind[kind].pop();
         if item.is_some() {
             free_count.fetch_sub(1, Relaxed);
         }
         item
     }
 
-    fn drain_all(&self, free_count: &AtomicUsize) -> Vec<T> {
-        let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
-        let mut drained = Vec::with_capacity(by_kind[DIRECT].len() + by_kind[COPY].len());
-        for q in &mut *by_kind {
+    /// Closes the pool and returns all buffered items so the caller can drop
+    /// them outside the lock. Any concurrent push that upgraded a `Weak<Home>`
+    /// before closure drops its item without touching `free_count`.
+    fn close_and_drain(&self, free_count: &AtomicUsize) -> Vec<T> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.closed = true;
+        let mut drained = Vec::with_capacity(inner.by_kind[DIRECT].len() + inner.by_kind[COPY].len());
+        for q in &mut inner.by_kind {
             free_count.fetch_sub(q.len(), Relaxed);
             drained.append(q);
         }
         drained
     }
+}
+
+/// Resets `item` (via `reset`) and returns it to its owning thread's [`Home`]
+/// pool if that thread is still alive, or drops it without resetting if the
+/// thread has ended.
+fn return_home<T>(
+    home: &Weak<Home<T>>,
+    kind: usize,
+    item: T,
+    free_count: &AtomicUsize,
+    reset: impl FnOnce(&T),
+) -> bool {
+    let Some(home) = home.upgrade() else {
+        return false;
+    };
+    reset(&item);
+    home.push(kind, item, free_count)
 }
 
 /// Reset allocators currently held across all threads' [`Home`] pools.
@@ -147,17 +183,16 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 /// owning thread's [`Home`] pool, or drops it if that thread has ended.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
-    let Some(home) = pooled.home.upgrade() else {
-        return;
-    };
-    // SAFETY: every list recorded from it since its reset gave its lease
-    // back: none is recording, and none the card may still run.
-    if let Err(e) = unsafe { pooled.allocator.Reset() } {
-        crate::host::fail(format_args!("a command allocator did not reset ({e})"));
-    }
-    COUNTS[RESET].fetch_add(1, Relaxed);
+    let home = pooled.home.clone();
     let kind = pooled.kind;
-    home.push(kind, pooled, &FREE_COUNT);
+    return_home(&home, kind, pooled, &FREE_COUNT, |p| {
+        // SAFETY: every list recorded from it since its reset gave its lease
+        // back: none is recording, and none the card may still run.
+        if let Err(e) = unsafe { p.allocator.Reset() } {
+            crate::host::fail(format_args!("a command allocator did not reset ({e})"));
+        }
+        COUNTS[RESET].fetch_add(1, Relaxed);
+    });
 }
 
 /// A thread's allocators for the frame, by kind, and its affine free pool.
@@ -178,7 +213,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-    use super::{COPY, DIRECT, Home, drain_preserving_capacity};
+    use super::{COPY, DIRECT, Home, drain_preserving_capacity, return_home};
 
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {
@@ -217,16 +252,44 @@ mod tests {
     }
 
     #[test]
+    fn return_home_routes_live_weak_and_drops_dead_or_closed() {
+        let free_count = AtomicUsize::new(0);
+        let home = Arc::new(Home::new());
+        let weak = Arc::downgrade(&home);
+        let mut resets = 0usize;
+
+        assert!(return_home(&weak, DIRECT, "alloc-1", &free_count, |_| resets += 1));
+        assert_eq!(resets, 1);
+        assert_eq!(free_count.load(Relaxed), 1);
+        assert_eq!(home.pop(DIRECT, &free_count), Some("alloc-1"));
+        assert_eq!(free_count.load(Relaxed), 0);
+
+        // Concurrent return racing with thread exit: once closed, items are
+        // dropped without incrementing free_count even while an upgraded Arc exists.
+        assert!(home.close_and_drain(&free_count).is_empty());
+        assert!(!return_home(&weak, DIRECT, "alloc-closed", &free_count, |_| resets += 1));
+        assert_eq!(resets, 2);
+        assert_eq!(free_count.load(Relaxed), 0);
+        assert_eq!(home.pop(DIRECT, &free_count), None);
+
+        // After the owning thread drops its Arc<Home>, return_home skips reset.
+        drop(home);
+        assert!(!return_home(&weak, DIRECT, "alloc-dead", &free_count, |_| resets += 1));
+        assert_eq!(resets, 2);
+        assert_eq!(free_count.load(Relaxed), 0);
+    }
+
+    #[test]
     fn dropping_home_drains_buffered_items_and_invalidates_weak_return() {
         let free_count = AtomicUsize::new(0);
         let home = Arc::new(Home::new());
         let weak = Arc::downgrade(&home);
 
-        home.push(DIRECT, 10u32, &free_count);
-        home.push(COPY, 20u32, &free_count);
+        assert!(home.push(DIRECT, 10u32, &free_count));
+        assert!(home.push(COPY, 20u32, &free_count));
         assert_eq!(free_count.load(Relaxed), 2);
 
-        let drained = home.drain_all(&free_count);
+        let drained = home.close_and_drain(&free_count);
         assert_eq!(drained, [10, 20]);
         assert_eq!(free_count.load(Relaxed), 0);
 
@@ -254,10 +317,10 @@ impl Taken {
 
 impl Drop for Taken {
     fn drop(&mut self) {
-        self.let_go();
         if let Some(home) = self.home.take() {
-            drop(home.drain_all(&FREE_COUNT));
+            drop(home.close_and_drain(&FREE_COUNT));
         }
+        self.let_go();
     }
 }
 
