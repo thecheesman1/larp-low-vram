@@ -14,6 +14,9 @@ const WORD_COUNT: usize = 4;
 
 // Windows/system and multimedia keys may be intercepted by the shell
 // or delivered through WM_APPCOMMAND rather than ordinary key messages.
+// Ordinary keys rely on WM_KEYUP/WM_SYSKEYUP; if an overlay, IME or hook
+// swallows a key-up while the process stays focused, that key can remain
+// held until focus is lost. Focus resynchronization is the recovery path.
 const POLLED_SYSTEM_KEYS: [u8; 25] = [
     0x13, 0x2C, 0x5B, 0x5C, 0x5D, 0x5F, 0x7B, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE,
     0xAF, 0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7,
@@ -35,6 +38,31 @@ fn key_bit(vk: u8) -> Option<(usize, u64)> {
     }
 
     Some((usize::from(vk) / 64, 1u64 << (vk % 64)))
+}
+
+fn load_words(words: &[AtomicU64; WORD_COUNT]) -> [u64; WORD_COUNT] {
+    std::array::from_fn(|index| words[index].load(Ordering::Relaxed))
+}
+
+// The OS query stays in update_key; this transition is deliberately free of
+// Win32 calls so the exact atomic state mutation can be tested without a key
+// physically held on the test machine. Callers sharing KEY_STATE hold the lock.
+fn apply(words: &[AtomicU64; WORD_COUNT], vk: u8, down: bool, physical_down: bool) -> bool {
+    if physical_down != down {
+        return false;
+    }
+
+    let Some((index, mask)) = key_bit(vk) else {
+        return false;
+    };
+
+    if down {
+        words[index].fetch_or(mask, Ordering::Relaxed);
+    } else {
+        words[index].fetch_and(!mask, Ordering::Relaxed);
+    }
+
+    true
 }
 
 fn set_word(words: &mut [u64; WORD_COUNT], vk: u8, down: bool) {
@@ -139,11 +167,7 @@ fn ensure_synced() {
 pub(super) fn snapshot() -> [u64; WORD_COUNT] {
     ensure_synced();
 
-    let mut words = [0u64; WORD_COUNT];
-
-    for (index, state) in KEY_STATE.iter().enumerate() {
-        words[index] = state.load(Ordering::Relaxed);
-    }
+    let mut words = load_words(&KEY_STATE);
 
     // Preserve current state for keys that Windows may consume itself.
     for vk in POLLED_SYSTEM_KEYS {
@@ -214,10 +238,6 @@ fn update_key(wparam: usize, lparam: isize, down: bool) {
         return;
     };
 
-    let Some((index, mask)) = key_bit(vk) else {
-        return;
-    };
-
     let _guard = KEYBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     if !ACTIVE.load(Ordering::Acquire) {
@@ -225,18 +245,10 @@ fn update_key(wparam: usize, lparam: isize, down: bool) {
     }
 
     // Ignore synthetic PostMessage key events that do not reflect
-    // the actual asynchronous keyboard state.
+    // the actual asynchronous keyboard state. The state transition itself
+    // is in apply(), which is covered independently of physical hardware.
     let physical_down = unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
-
-    if physical_down != down {
-        return;
-    }
-
-    if down {
-        KEY_STATE[index].fetch_or(mask, Ordering::Relaxed);
-    } else {
-        KEY_STATE[index].fetch_and(!mask, Ordering::Relaxed);
-    }
+    apply(&KEY_STATE, vk, down, physical_down);
 }
 
 pub(super) fn handle_window_message(message: u32, wparam: usize, lparam: isize) {
@@ -322,6 +334,51 @@ mod tests {
     #[test]
     fn mapped_modifier_result_is_preferred() {
         assert_eq!(normalize_vk(0x11, 0x1D, true, 0xA2), Some(0xA2));
+    }
+
+    #[test]
+    fn message_vk_resolves_extended_right_control_and_alt() {
+        let right_control = ((0x1Du64 << 16) | (1 << 24)) as isize;
+        let right_alt = ((0x38u64 << 16) | (1 << 24)) as isize;
+
+        assert_eq!(message_vk(0x11, right_control), Some(0xA3));
+        assert_eq!(message_vk(0x12, right_alt), Some(0xA5));
+    }
+
+    #[test]
+    fn apply_tracks_keydown_then_keyup_in_the_atomic_bitset() {
+        let words: [AtomicU64; WORD_COUNT] = std::array::from_fn(|_| AtomicU64::new(0));
+
+        assert!(apply(&words, 0x41, true, true));
+        assert_eq!(held_vks(load_words(&words)).collect::<Vec<_>>(), vec![0x41]);
+
+        assert!(apply(&words, 0x41, false, false));
+        assert_eq!(held_vks(load_words(&words)).count(), 0);
+    }
+
+    #[test]
+    fn apply_rejects_events_that_disagree_with_physical_key_state() {
+        let words: [AtomicU64; WORD_COUNT] = std::array::from_fn(|_| AtomicU64::new(0));
+
+        assert!(!apply(&words, 0x41, true, false));
+        assert!(!apply(&words, 0x41, false, true));
+        assert_eq!(held_vks(load_words(&words)).count(), 0);
+    }
+
+    #[test]
+    fn focus_lost_if_active_clears_held_state() {
+        {
+            let _guard = KEYBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            clear_locked();
+            let (index, mask) = key_bit(0x41).expect("A is in the polled key domain");
+            KEY_STATE[index].store(mask, Ordering::Relaxed);
+            ACTIVE.store(true, Ordering::Release);
+        }
+
+        focus_lost_if_active();
+
+        assert!(!ACTIVE.load(Ordering::Acquire));
+        assert_eq!(load_words(&KEY_STATE), [0; WORD_COUNT]);
     }
 
     #[test]
