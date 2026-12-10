@@ -864,12 +864,25 @@ fn skips_new(p: &Pending) -> bool {
     let Some(limit) = skip_new_for() else { return false };
     // (A quad mask variant never waits, `budgeted_wait`: its base pipeline draws meanwhile.)
     // (Before the title's render phases are built, in the world's load, a
-    // draw may be one of a kind into a target kept across frames: it waits.)
-    if p.base.is_some() || holding_input() || !PHASES_DONE.load(Ordering::Relaxed) || !workers() {
+    // draw may be one of a kind into a target kept across frames: it waits.
+    // Without the detour of their build nothing says they are: never skips.)
+    if p.base.is_some() || holding_input() || !workers() {
+        return false;
+    }
+    if !PHASES_DONE.load(Ordering::Relaxed) {
+        if !PHASES_HOOKED.load(Ordering::Relaxed) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    "pipelines: LARP_PIPELINE_SKIP_NEW_MS skips nothing in this run: the title's render-phase \
+                     build is not detoured, so play is not told apart from the world's load"
+                );
+            });
+        }
         return false;
     }
     if !may_skip(p) {
-        if !p.lasting() && !p.warmed.load(Ordering::Relaxed) {
+        if !p.lasting() && !p.warmed.load(Ordering::Relaxed) && p.shaders.iter().any(|s| s.stores_anything()) {
             note_kept_for_stores(p);
         }
         return false;
