@@ -194,6 +194,14 @@ pub(crate) fn mode() -> Mode {
     MANIFEST.get().map_or(Mode::Off, |loaded| loaded.mode)
 }
 
+/// Whether entries changed since the file was read or last written: the
+/// blobs' sweep saves it even when the list of creations did not change
+/// ([`super::blobs::save_soon`]), so that the names learned by passing the
+/// listed pipelines over reach the next start before the process ends.
+pub(crate) fn waiting() -> bool {
+    MANIFEST.get().is_some_and(|loaded| state(loaded).dirty)
+}
+
 /// The blob's name the manifest has for the title pipeline with `key`.
 pub(crate) fn expected(key: &str) -> Option<String> {
     let loaded = MANIFEST.get()?;

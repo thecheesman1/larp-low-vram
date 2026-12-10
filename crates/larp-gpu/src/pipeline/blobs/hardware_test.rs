@@ -267,8 +267,10 @@ fn native_windows_compute_blob_dispatch() {
         "Cold and warm readbacks: all {WORDS} words matched (1, 4, …, 190); warm PSO accepted the disk blob"
     );
 
+    let entries = store.entries.clone().unwrap();
+    drop(store);
     std::fs::remove_file(&entry).unwrap();
     std::fs::remove_dir(entry.parent().unwrap()).unwrap();
-    std::fs::remove_dir(store.entries.as_ref().unwrap()).unwrap();
+    std::fs::remove_dir_all(entries).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }
