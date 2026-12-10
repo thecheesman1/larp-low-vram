@@ -19,5 +19,9 @@ pub trait Converter: Send + Sync {
     fn id(&self) -> &'static str;
     /// Bump whenever the output for a given input changes.
     fn version(&self) -> u32;
+    /// Lookup identity; existing converters retain their BLAKE3 keys.
+    fn cache_key(&self, input: &[u8]) -> CacheKey {
+        CacheKey::new(self, input)
+    }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>>;
 }

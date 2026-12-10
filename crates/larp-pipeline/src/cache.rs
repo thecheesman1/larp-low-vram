@@ -12,13 +12,26 @@ use crate::Converter;
 pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
-    pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+    pub fn new<C: Converter + ?Sized>(converter: &C, input: &[u8]) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(converter.id().as_bytes());
         h.update(&[0]);
         h.update(&converter.version().to_le_bytes());
         h.update(input);
         CacheKey(h.finalize())
+    }
+
+    /// Non-cryptographic lookup key with the same input framing as `new`.
+    /// The 128-bit digest is padded to keep existing cache path widths.
+    pub fn xxh3<C: Converter + ?Sized>(converter: &C, input: &[u8]) -> Self {
+        let mut h = xxhash_rust::xxh3::Xxh3::new();
+        h.update(converter.id().as_bytes());
+        h.update(&[0]);
+        h.update(&converter.version().to_le_bytes());
+        h.update(input);
+        let mut digest = [0u8; 32];
+        digest[..16].copy_from_slice(&h.digest128().to_le_bytes());
+        CacheKey(blake3::Hash::from_bytes(digest))
     }
 
     pub fn to_hex(&self) -> String {
@@ -49,7 +62,7 @@ impl Cache {
     /// Returns the cached output for `input`, converting it first if needed.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
         let looking = larp_tracy::zone!("cache: look up");
-        let key = CacheKey::new(converter, input);
+        let key = converter.cache_key(input);
         let path = self.path_for(&key);
         let found = is_usable(&path);
         drop(looking);
@@ -202,6 +215,61 @@ mod tests {
     }
 
     struct TestConverter<F>(F);
+
+    struct KeyConverter(&'static str, u32);
+
+    impl Converter for KeyConverter {
+        fn id(&self) -> &'static str {
+            self.0
+        }
+        fn version(&self) -> u32 {
+            self.1
+        }
+        fn cache_key(&self, input: &[u8]) -> CacheKey {
+            CacheKey::xxh3(self, input)
+        }
+        fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
+            Ok(input.to_vec())
+        }
+    }
+
+    #[test]
+    fn xxh3_preserves_key_framing_and_separates_converter_fields() {
+        let converter = KeyConverter("shader.dxil", 2);
+        let input = b"synthetic settings and shader";
+        let key = converter.cache_key(input);
+        let mut framed = converter.id().as_bytes().to_vec();
+        framed.push(0);
+        framed.extend_from_slice(&converter.version().to_le_bytes());
+        framed.extend_from_slice(input);
+        let mut expected = [0u8; 32];
+        expected[..16].copy_from_slice(&xxhash_rust::xxh3::xxh3_128(&framed).to_le_bytes());
+        assert_eq!(key, CacheKey(blake3::Hash::from_bytes(expected)));
+        assert_ne!(key, CacheKey::new(&converter, input));
+        assert_ne!(key, KeyConverter("shader-quad-mask.dxil", 2).cache_key(input));
+        assert_ne!(key, KeyConverter("shader.dxil", 3).cache_key(input));
+        assert_ne!(key, converter.cache_key(b"changed settings or shader"));
+    }
+
+    #[test]
+    fn cache_uses_converter_key_and_other_converters_retain_blake3() {
+        let dir = TestDir::new();
+        let converter = KeyConverter("shader.dxil", 2);
+        let input = b"synthetic shader";
+        let wanted = dir.0.path_for(&converter.cache_key(input));
+        let old = dir.0.path_for(&CacheKey::new(&converter, input));
+        // The old algorithm's output must never satisfy the new lookup.
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, b"stale").unwrap();
+        assert_eq!(dir.0.get_or_convert(&converter, input).unwrap(), wanted);
+        assert_eq!(std::fs::read(&wanted).unwrap(), input);
+        assert_eq!(std::fs::read(&old).unwrap(), b"stale");
+        assert_eq!(dir.0.get_or_convert(&converter, input).unwrap(), wanted);
+        let ordinary = TestConverter(|bytes: &[u8]| Ok(bytes.to_vec()));
+        let original = CacheKey::new(&ordinary, input);
+        assert_eq!(ordinary.cache_key(input), original);
+        assert_eq!(dir.0.get_or_convert(&ordinary, input).unwrap(), dir.0.path_for(&original));
+    }
 
     impl<F: Fn(&[u8]) -> Result<Vec<u8>> + Send + Sync> Converter for TestConverter<F> {
         fn id(&self) -> &'static str {
