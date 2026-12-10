@@ -3000,6 +3000,7 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            stores_any: OnceLock::new(),
         })
     }
 
