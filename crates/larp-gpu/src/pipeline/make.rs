@@ -692,7 +692,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             // (`start` above). The driver's own cache makes most such in
             // about a millisecond, so this draw waits a few for that; on a
             // first compile it is skipped, not held for the compile.
-            wait_budgeted(p, frame, SKIP_NEW_WAIT);
+            wait_skip_new(p, frame);
             if p.made.get().is_none() {
                 note_skipped(p);
             }
@@ -792,12 +792,14 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
 }
 
 /// Opt-in (`LARP_PIPELINE_SKIP_NEW_MS=<ms>`; unset or 0 keeps the default
-/// waits): in play, a draw whose graphics pipeline is new to the cache is
+/// waits): in play (the title's render phases built), a draw whose
+/// graphics pipeline is new to the cache is
 /// skipped while a worker makes it, for up to `<ms>` from its first skip,
 /// and waits as before after that.
 ///
-/// New to the cache means no start warmed it ([`Pending::warmed`]): it was
-/// not listed by an earlier run and no worker made it for its blob yet, so
+/// New to the cache means no start warmed it ([`Pending::warmed`]) and the
+/// warm manifest names no blob of it: it was not listed by an earlier run
+/// and no worker made it for its blob yet, so
 /// its making is the host driver's full compile, 0.1 to 0.7 s for one mesh
 /// and pixel pipeline, on the drawing thread when that thread claims it
 /// ([`wait_for`]). In one 7-minute drive five of the fourteen 5-second
@@ -812,7 +814,9 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
 /// targets' pixels, a later pass, frame or the title's CPU may read or
 /// wait on. A skipped draw is an object missing
 /// for the length of its compile the first time it is seen; a one-time draw
-/// is lost once, as with `LARP_PIPELINE_WAIT_MS`.
+/// is lost once, as with `LARP_PIPELINE_WAIT_MS`, and if it drew into a
+/// target the title keeps across frames, what it would have added there
+/// stays missing until the title draws that again.
 ///
 /// Before skipping, the draw waits up to [`SKIP_NEW_WAIT`] (per frame, all
 /// threads) for the worker: a pipeline the host driver compiled before,
@@ -838,6 +842,16 @@ fn skip_new_for() -> Option<Duration> {
 /// they are skipped ([`skips_new`]).
 const SKIP_NEW_WAIT: Duration = Duration::from_millis(4);
 
+/// Waits up to [`SKIP_NEW_WAIT`] per title frame (all threads) for a worker
+/// to finish `p`: a budget of its own, not `LARP_PIPELINE_WAIT_MS`'s
+/// ([`wait_budgeted`]), so neither switch spends the other's.
+fn wait_skip_new(p: &Pending, frame: u64) {
+    static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+    run_with_frame_budget(&SPENT, SKIP_NEW_WAIT, frame, |left| {
+        until_made(p, left);
+    });
+}
+
 /// Whether skipping a draw with `p` is allowed `now_ms` when its first skip
 /// was `first_ms` (`u64::MAX`: none yet) and skips may last `limit_ms`.
 fn skip_window_open(first_ms: u64, now_ms: u64, limit_ms: u64) -> bool {
@@ -849,7 +863,9 @@ fn skip_window_open(first_ms: u64, now_ms: u64, limit_ms: u64) -> bool {
 fn skips_new(p: &Pending) -> bool {
     let Some(limit) = skip_new_for() else { return false };
     // (A quad mask variant never waits, `budgeted_wait`: its base pipeline draws meanwhile.)
-    if p.base.is_some() || holding_input() || !workers() {
+    // (Before the title's render phases are built, in the world's load, a
+    // draw may be one of a kind into a target kept across frames: it waits.)
+    if p.base.is_some() || holding_input() || !PHASES_DONE.load(Ordering::Relaxed) || !workers() {
         return false;
     }
     if !may_skip(p) {
@@ -863,7 +879,9 @@ fn skips_new(p: &Pending) -> bool {
 }
 
 /// Whether a draw with `p` may be skipped at all while it is made
-/// ([`skips_new`]): new to the cache (not [`Pending::warmed`]), not
+/// ([`skips_new`]): new to the cache (not [`Pending::warmed`], and no
+/// blob of it named by the warm manifest, [`super::manifest::expected`]:
+/// one made from its blob in under a millisecond waits), not
 /// [`Pending::lasting`], and no program of it can store anything
 /// ([`Shader::stores_anything`]). A skipped draw then leaves nothing out
 /// but its pixels in its targets: no buffer, title memory or texture it
@@ -871,7 +889,10 @@ fn skips_new(p: &Pending) -> bool {
 /// pass, frame, readback or wait of the title's can depend on the draw.
 /// The others wait as without the switch.
 fn may_skip(p: &Pending) -> bool {
-    !p.lasting() && !p.warmed.load(Ordering::Relaxed) && !p.shaders.iter().any(|s| s.stores_anything())
+    !p.lasting()
+        && !p.warmed.load(Ordering::Relaxed)
+        && !p.shaders.iter().any(|s| s.stores_anything())
+        && super::manifest::expected(&p.key).is_none()
 }
 
 /// Pipelines new to the cache whose draws waited, not skipped, because a
@@ -2966,8 +2987,27 @@ mod tests {
         assert!(!may_skip(&warmed));
         // A program whose code is unknown counts as storing (`stores_anything`).
         assert!(!may_skip(&Pending::new(vec![pending("pixel", "unknown").shaders[0].clone()], None)));
-        // Lasting (compute): never skipped.
-        assert!(!may_skip(&pending("compute", "c")));
+        // Lasting (a dispatch, a bake's pixel program): never skipped, even
+        // when nothing it runs stores.
+        assert!(!may_skip(&with_stores(&[("compute", "c", false)])));
+        let bake = crate::draw::BAKE_PIXEL_SHADERS[0];
+        assert!(!may_skip(&with_stores(&[("vertex", "v", false), ("pixel", bake, false)])));
+        assert!(may_skip(&with_stores(&[("vertex", "v", false), ("pixel", "p", false)])));
+    }
+
+    /// A pipeline of `(stage, hash, stores)` programs.
+    fn with_stores(programs: &[(&'static str, &str, bool)]) -> Pending {
+        let shaders = programs.iter().map(|&(stage, hash, stores)| {
+            Arc::new(Shader {
+                stage,
+                hash: hash.to_owned(),
+                container: Default::default(),
+                translated: OnceLock::new(),
+                quad: OnceLock::new(),
+                stores_any: OnceLock::from(stores),
+            })
+        });
+        Pending::new(shaders.collect(), None)
     }
 
     fn drained(queue: &mut Queue) -> Vec<String> {
