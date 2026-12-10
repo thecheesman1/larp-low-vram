@@ -475,6 +475,52 @@ fn a_process_store_keeps_to_the_cap_it_is_given() {
 }
 
 #[test]
+fn the_blob_index_is_scanned_once_and_then_appended() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let dir = store.entries.clone().unwrap();
+
+    // An entry written beside the store is found by the fallback metadata
+    // call and added to the index.
+    write(&dir, PSO, BLOB_A, false);
+    assert!(store.on_disk(PSO));
+    let index = fs::read_to_string(dir.join(INDEX_FILE)).unwrap();
+    assert!(index.lines().any(|line| line == PSO), "the entry is indexed: {index:?}");
+    drop(store);
+
+    // Without the index (an older build's cache), the next store scans the
+    // entries' names once and writes it.
+    fs::remove_file(dir.join(INDEX_FILE)).unwrap();
+    let reopened = disk(&scratch.0, A);
+    assert!(reopened.on_disk(PSO), "a missing index is built from the entries");
+    let rebuilt = fs::read_to_string(dir.join(INDEX_FILE)).unwrap();
+    assert!(rebuilt.lines().any(|line| line == PSO), "the scan wrote the entry: {rebuilt:?}");
+    assert!(!rebuilt.lines().any(|line| line == INDEX_FILE), "the index itself is not an entry");
+}
+
+#[test]
+fn a_torn_or_foreign_line_in_the_blob_index_is_ignored() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let dir = store.entries.clone().unwrap();
+    fs::create_dir_all(&dir).unwrap();
+    write(&dir, PSO, BLOB_A, false);
+    fs::write(dir.join(INDEX_FILE), format!("{PSO}\n{PSO}/{PSO}\nshort\n")).unwrap();
+    drop(store);
+
+    let reopened = disk(&scratch.0, A);
+    assert!(reopened.on_disk(PSO));
+
+    // A name the index lacks still falls back to the entry on disk, and is
+    // added so that a later start does not ask for its metadata.
+    let another = "fedcba9876543210fedcba9876543210";
+    write(&dir, another, BLOB_B, false);
+    assert!(reopened.on_disk(another));
+    let index = fs::read_to_string(dir.join(INDEX_FILE)).unwrap();
+    assert!(index.lines().any(|line| line == another), "the fallback indexed it: {index:?}");
+}
+
+#[test]
 fn retained_cap_reads_megabytes_with_a_default() {
     assert_eq!(retained_cap(None), RETAINED_MB_DEFAULT << 20);
     assert_eq!(retained_cap(Some("not a number")), RETAINED_MB_DEFAULT << 20);

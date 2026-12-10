@@ -19,6 +19,11 @@
 //!   Each file has a header of ours (a tag, the blob's length and a hash
 //!   of it), then the host's blob. A file that is short, of another tag or
 //!   whose hash does not match is counted as damaged and taken as absent.
+//! - [`BlobIndex`] keeps the names of the entries in the folder beside
+//!   them (`blobs-index-v1.txt`), so that a warm start passes over tens of
+//!   thousands of listed pipelines without a metadata call for each, which
+//!   an NTFS mount answered in 35 ms apiece. The first start after the
+//!   index was introduced reads the subfolders' names once and writes it.
 //! - Entries are written once, by one writer thread below normal priority
 //!   fed by a channel, to a temporary name and renamed when complete: a
 //!   file under an entry's name is always whole. The one lock shared with
@@ -40,9 +45,9 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -93,8 +98,220 @@ enum Scope<'a> {
 
 type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
 
+/// The names of the blobs in one entries folder ([`Store::on_disk`]): what
+/// [`INDEX_FILE`] holds, read once, then appended as the writer stores an
+/// entry.
+///
+/// A metadata call per listed pipeline is cheap on a local SSD but not on
+/// the drives these caches are often copied to: on an NTFS mount, 300 calls
+/// took 10.6 s (35 ms each), and a warm start asks for all 88,000 listed
+/// pipelines. Reading the 256 subfolders' names instead took 0.65 s for 10
+/// of them (about 15 s for a full cache), once, after which a hash-set
+/// lookup answers each.
+///
+/// A name the index lacks still gets a metadata call, and is added when it
+/// is there: an index lost, cut short by a kill, or written before this was
+/// introduced never hides an entry. A name the index has but whose file
+/// was deleted passes the warmup over; its first draw reads no blob and
+/// makes it then, as a missing one always has.
+struct BlobIndex {
+    file: PathBuf,
+    names: Mutex<HashSet<String>>,
+    /// Held by the writer, which is the only thread that appends.
+    appending: Mutex<Option<std::fs::File>>,
+    append_failed: AtomicBool,
+}
+
+/// The blob names beside an entries folder's two-hex-digit subfolders, one
+/// 32-hex-digit name a line.
+const INDEX_FILE: &str = "blobs-index-v1.txt";
+
+/// Whether `bytes` are all lower-case hexadecimal, as a blob name's are.
+fn lower_hex(bytes: &[u8]) -> bool {
+    bytes.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+impl BlobIndex {
+    /// The index of `dir`, read from [`INDEX_FILE`] or, the first time,
+    /// built from the names of the subfolders already there.
+    fn open(dir: &Path) -> BlobIndex {
+        let began = Instant::now();
+        let file = dir.join(INDEX_FILE);
+        let mut names = HashSet::new();
+        let read = match std::fs::read(&file) {
+            Ok(bytes) => {
+                for line in bytes.split(|&b| b == b'\n') {
+                    let line = line.strip_suffix(b"\r").unwrap_or(line);
+                    if line.len() == 32
+                        && lower_hex(line)
+                        && let Ok(name) = std::str::from_utf8(line)
+                    {
+                        names.insert(name.to_owned());
+                    }
+                }
+                // An empty or unreadable-looking index is no index: scan
+                // rather than ask for every entry's metadata.
+                !names.is_empty()
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    path = %file.display(),
+                    "pipeline blobs: the names' index is not read, the entries' names are scanned"
+                );
+                false
+            }
+        };
+        let mut scanned = 0;
+        if !read && dir.is_dir() {
+            scan_entries(dir, &mut names);
+            scanned = names.len();
+        }
+        let index = BlobIndex {
+            file,
+            names: Mutex::new(names),
+            appending: Mutex::new(None),
+            append_failed: AtomicBool::new(false),
+        };
+        if scanned > 0 {
+            index.rewrite();
+        }
+        let count = index.names.lock().unwrap_or_else(|e| e.into_inner()).len();
+        tracing::debug!(
+            entries = count,
+            scanned,
+            ms = began.elapsed().as_millis() as u64,
+            "pipeline blobs: the names of the entries are indexed"
+        );
+        index
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.names.lock().unwrap_or_else(|e| e.into_inner()).contains(name)
+    }
+
+    /// Adds `name` to the index and to [`INDEX_FILE`], if it is new. The
+    /// names' lock is not held over the file: a lookup by a worker waits
+    /// for no disk call.
+    fn note(&self, name: &str) {
+        if !self.names.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned()) {
+            return;
+        }
+        let mut appending = self.appending.lock().unwrap_or_else(|e| e.into_inner());
+        if appending.is_none() {
+            match std::fs::OpenOptions::new().create(true).append(true).open(&self.file) {
+                Ok(file) => *appending = Some(file),
+                Err(e) => {
+                    if !self.append_failed.swap(true, Relaxed) {
+                        tracing::warn!(
+                            error = %e,
+                            path = %self.file.display(),
+                            "pipeline blobs: an entry is not added to the names' index"
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+        if let Some(file) = appending.as_mut()
+            && let Err(e) = std::io::Write::write_all(file, name.as_bytes())
+                .and_then(|()| std::io::Write::write_all(file, b"\n"))
+            && !self.append_failed.swap(true, Relaxed)
+        {
+            tracing::warn!(
+                error = %e,
+                path = %self.file.display(),
+                "pipeline blobs: an entry is not added to the names' index"
+            );
+        }
+    }
+
+    /// Writes the whole index (the first start after it was introduced).
+    fn rewrite(&self) {
+        let names = self.names.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sorted: Vec<&String> = names.iter().collect();
+        sorted.sort_unstable();
+        let mut text = String::with_capacity(sorted.len() * 33);
+        for name in sorted {
+            text.push_str(name);
+            text.push('\n');
+        }
+        let tmp = self.file.with_extension(format!("{}.tmp", std::process::id()));
+        let written = self
+            .file
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&tmp, text))
+            .and_then(|()| std::fs::rename(&tmp, &self.file));
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            tracing::warn!(
+                error = %e,
+                path = %self.file.display(),
+                "pipeline blobs: the entries' names are not written to their index"
+            );
+        }
+    }
+}
+
+/// Adds the names of the entries already in `dir` to `names`, without a
+/// metadata call each: only the names of its two-hex-digit subfolders. The
+/// subfolders are read side by side (up to eight), a full cache's 256 of
+/// them in a few seconds rather than a quarter of a minute.
+fn scan_entries(dir: &Path, names: &mut HashSet<String>) {
+    let Ok(subfolders) = std::fs::read_dir(dir) else { return };
+    let subfolders: Vec<(String, PathBuf)> = subfolders
+        .flatten()
+        .filter_map(|subfolder| {
+            let first = subfolder.file_name().into_string().ok()?;
+            (first.len() == 2 && lower_hex(first.as_bytes())).then(|| (first, subfolder.path()))
+        })
+        .collect();
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 8)
+        .min(subfolders.len());
+    if threads <= 1 {
+        scan_subfolders(&subfolders, names);
+        return;
+    }
+    let chunk = subfolders.len().div_ceil(threads);
+    let scanned: Vec<HashSet<String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = subfolders
+            .chunks(chunk)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    let mut found = HashSet::new();
+                    scan_subfolders(chunk, &mut found);
+                    found
+                })
+            })
+            .collect();
+        handles.into_iter().map(|handle| handle.join().unwrap_or_default()).collect()
+    });
+    for found in scanned {
+        names.extend(found);
+    }
+}
+
+/// [`scan_entries`]' work on one run of subfolders.
+fn scan_subfolders(subfolders: &[(String, PathBuf)], names: &mut HashSet<String>) {
+    for (first, path) in subfolders {
+        let Ok(entries) = std::fs::read_dir(path) else { continue };
+        for entry in entries.flatten() {
+            let Ok(rest) = entry.file_name().into_string() else { continue };
+            if rest.len() == 30 && lower_hex(rest.as_bytes()) {
+                names.insert(format!("{first}{rest}"));
+            }
+        }
+    }
+}
+
 struct Store {
     entries: Option<PathBuf>,
+    /// The names of the entries in `entries` ([`BlobIndex`]).
+    known: Option<Arc<BlobIndex>>,
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
@@ -174,16 +391,24 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+        let known = entries.as_deref().map(|dir| Arc::new(BlobIndex::open(dir)));
+        Self { entries, known, pending: Arc::default(), retained: Mutex::default(), retained_cap }
     }
 
     fn on_disk(&self, name: &str) -> bool {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
             return true;
         }
-        self.entries.as_ref().is_some_and(|dir| {
-            std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
-        })
+        let Some(dir) = &self.entries else { return false };
+        if self.known.as_ref().is_some_and(|known| known.contains(name)) {
+            return true;
+        }
+        let present =
+            std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64);
+        if present && let Some(known) = &self.known {
+            known.note(name);
+        }
+        present
     }
 }
 
@@ -563,7 +788,14 @@ fn read(store: &Store, name: &str) -> Found {
                 && &bytes[..8] == TAG
                 && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
                 && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
-            if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
+            if whole {
+                if let Some(known) = &store.known {
+                    known.note(name);
+                }
+                Found::Blob(Arc::from(&bytes[HEADER..]))
+            } else {
+                Found::Damaged
+            }
         }
     };
     COUNTS.read.add(began.elapsed());
@@ -803,7 +1035,14 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
-    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
+    Entry {
+        dir: PathBuf,
+        pending: Arc<Pending>,
+        known: Option<Arc<BlobIndex>>,
+        name: String,
+        blob: Arc<[u8]>,
+        replace: bool,
+    },
     /// The list of the title's creations, and the counts' line after it.
     Created,
 }
@@ -822,6 +1061,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     if !send(Job::Entry {
         dir: dir.clone(),
         pending: store.pending.clone(),
+        known: store.known.clone(),
         name: name.to_owned(),
         blob,
         replace,
@@ -865,8 +1105,12 @@ fn send(job: Job) -> bool {
             }
             for job in jobs {
                 match job {
-                    Job::Entry { dir, pending, name, blob, replace } => {
-                        write(&dir, &name, &blob, replace);
+                    Job::Entry { dir, pending, known, name, blob, replace } => {
+                        if write(&dir, &name, &blob, replace)
+                            && let Some(known) = &known
+                        {
+                            known.note(&name);
+                        }
                         forget(&pending, &name, &blob);
                     }
                     Job::Created => {
@@ -890,12 +1134,13 @@ fn send(job: Job) -> bool {
 }
 
 /// Writes the entry named `name` (the writer's thread): to a temporary
-/// name beside it, renamed over it when whole.
-fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
+/// name beside it, renamed over it when whole. Whether an entry of that
+/// name is on disk after it.
+fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) -> bool {
     let _zone = larp_tracy::zone!("pipeline blob: write");
     let path = path_of(dir, name);
     if !replace && path.is_file() {
-        return;
+        return true;
     }
     let began = Instant::now();
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
@@ -914,20 +1159,22 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
         Ok(()) => {
             COUNTS.written.fetch_add(1, Relaxed);
             COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
+            true
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
                 tracing::warn!(error = %e, path = %path.display(), "pipeline blobs: an entry was not written");
             }
+            false
         }
     }
 }
 
 /// Called once a second by the host's sweep: at most
-/// every 20 s, when the title created pipelines the list lacks or
-/// entries were written since the last time, the writer appends to the
-/// list and says the counts.
+/// every 20 s, when the title created pipelines the list lacks, the warm
+/// manifest learned names, or entries were written since the last time,
+/// the writer appends to the list, saves the manifest and says the counts.
 pub(crate) fn save_soon() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
@@ -936,7 +1183,7 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    if !super::created::waiting() && !super::manifest::waiting() && WRITTEN.load(Relaxed) == written {
         return;
     }
     LAST.store(now, Relaxed);
