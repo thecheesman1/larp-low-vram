@@ -52,6 +52,20 @@ hashing time). At one lookup per shader, 20,000 lookups would save about
 not establish a comparable improvement in loading time, compilation time,
 FPS, frame-time p99, disk throughput or memory use.
 
+## Clean contribution rerun (2026-12-09)
+
+The committed benchmark calls the real CacheKey constructors. This rerun was
+performed after the workspace tests, diagnostics check and release build
+completed, with normal release flags and no target-cpu override. The catalog
+snapshot contained 19,090 complete records (197,466,928 bytes); the same seed
+selected 20 containers ranging from 832 to 19,400 bytes. No raw shader content
+or catalog is included in this repository.
+
+| Build | Measurement | BLAKE3 | XXH3-128 | Ratio |
+| --- | --- | ---: | ---: | ---: |
+| Normal release | Raw container | 2.470 us | 0.171 us | 14.45x |
+| Normal release | Framed lookup key | 4.798 us | 0.222 us | 21.65x |
+
 ## Cache impact
 
 Existing shader lookup keys miss once and translations are cached under new
